@@ -5,13 +5,15 @@ set -e  # 遇到错误立即退出
 GREEN='\033[0;32m'
 RED='\033[0;31m'
 YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
 NC='\033[0m'
 
 # 工作目录
-WORK_DIR="/opt/docker-hub-proxy"
+WORK_DIR="/opt/docker-registry-proxy"
 
 echo -e "${GREEN}==============================================${NC}"
-echo -e "${GREEN}   Docker Hub 代理 (Caddy + Registry) 一键部署${NC}"
+echo -e "${GREEN}   多源容器镜像代理一键部署脚本${NC}"
+echo -e "${GREEN}   支持: Docker Hub, GitHub, GCR, K8s, Quay, NVIDIA${NC}"
 echo -e "${GREEN}==============================================${NC}"
 
 # 1. 检查 Docker 环境
@@ -25,23 +27,32 @@ if ! docker compose version &> /dev/null && ! docker-compose version &> /dev/nul
     exit 1
 fi
 
-# 2. 获取域名
-echo -e "${YELLOW}请输入你的域名 (例如 hub.example.com):${NC}"
-read -r -p "> " DOMAIN
+# 2. 获取基础域名
+echo -e "${YELLOW}请输入你的基础域名 (例如 registry.example.com):${NC}"
+echo -e "${BLUE}提示: 将自动创建子域名如 hub.registry.example.com${NC}"
+read -r -p "> " BASE_DOMAIN
 
-if [ -z "$DOMAIN" ]; then
+if [ -z "$BASE_DOMAIN" ]; then
     echo -e "${RED}[错误] 域名不能为空！${NC}"
     exit 1
 fi
 
 # 检查域名格式
-if ! [[ "$DOMAIN" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$ ]]; then
+if ! [[ "$BASE_DOMAIN" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$ ]]; then
     echo -e "${RED}[错误] 域名格式不正确！${NC}"
     exit 1
 fi
 
-echo -e "${YELLOW}[提示] 请确保域名 $DOMAIN 已解析到本服务器 IP${NC}"
-read -r -p "按回车键继续..."
+echo ""
+echo -e "${YELLOW}需要配置以下 DNS 解析记录 (A 记录指向本服务器):${NC}"
+echo -e "  hub.$BASE_DOMAIN      → Docker Hub"
+echo -e "  ghcr.$BASE_DOMAIN     → GitHub Container Registry"
+echo -e "  gcr.$BASE_DOMAIN      → Google Container Registry"
+echo -e "  k8s.$BASE_DOMAIN      → Kubernetes Registry"
+echo -e "  quay.$BASE_DOMAIN     → Quay.io"
+echo -e "  nvcr.$BASE_DOMAIN     → NVIDIA GPU Cloud"
+echo ""
+read -r -p "DNS 已配置完成？按回车继续..."
 
 # 3. 检查端口占用
 if ss -tulpn | grep -q ':80\|:443'; then
@@ -53,8 +64,49 @@ if ss -tulpn | grep -q ':80\|:443'; then
     fi
 fi
 
-# 4. 配置认证
-echo -e "${YELLOW}是否开启密码保护 (防止他人盗用流量)? [y/n]${NC}"
+# 4. 选择要启用的镜像源
+echo ""
+echo -e "${YELLOW}选择要启用的镜像源 (默认全部启用):${NC}"
+echo -e "1. Docker Hub       (hub.$BASE_DOMAIN)"
+echo -e "2. GitHub           (ghcr.$BASE_DOMAIN)"
+echo -e "3. Google GCR       (gcr.$BASE_DOMAIN)"
+echo -e "4. Kubernetes       (k8s.$BASE_DOMAIN)"
+echo -e "5. Quay.io          (quay.$BASE_DOMAIN)"
+echo -e "6. NVIDIA           (nvcr.$BASE_DOMAIN)"
+echo ""
+read -r -p "输入要启用的编号 (用空格分隔, 直接回车=全部): " SELECTED
+
+# 默认全部启用
+if [ -z "$SELECTED" ]; then
+    ENABLE_DOCKERHUB=true
+    ENABLE_GHCR=true
+    ENABLE_GCR=true
+    ENABLE_K8S=true
+    ENABLE_QUAY=true
+    ENABLE_NVCR=true
+else
+    ENABLE_DOCKERHUB=false
+    ENABLE_GHCR=false
+    ENABLE_GCR=false
+    ENABLE_K8S=false
+    ENABLE_QUAY=false
+    ENABLE_NVCR=false
+    
+    for num in $SELECTED; do
+        case $num in
+            1) ENABLE_DOCKERHUB=true ;;
+            2) ENABLE_GHCR=true ;;
+            3) ENABLE_GCR=true ;;
+            4) ENABLE_K8S=true ;;
+            5) ENABLE_QUAY=true ;;
+            6) ENABLE_NVCR=true ;;
+        esac
+    done
+fi
+
+# 5. 配置认证
+echo ""
+echo -e "${YELLOW}是否启用全局密码保护？[y/n]${NC}"
 read -r -p "> " ENABLE_AUTH
 
 AUTH_CONFIG=""
@@ -78,13 +130,8 @@ if [[ "$ENABLE_AUTH" =~ ^[Yy]$ ]]; then
         exit 1
     fi
     
-    echo -e "${GREEN}[信息] 正在拉取 Caddy 镜像以生成密码哈希...${NC}"
-    if ! docker pull caddy:latest > /dev/null 2>&1; then
-        echo -e "${RED}[错误] 拉取 Caddy 镜像失败！${NC}"
-        exit 1
-    fi
-    
-    # 生成哈希
+    echo -e "${GREEN}[信息] 生成密码哈希...${NC}"
+    docker pull caddy:latest > /dev/null 2>&1
     HASHED_PASSWORD=$(docker run --rm caddy caddy hash-password --plaintext "$PASSWORD")
     
     if [ -z "$HASHED_PASSWORD" ]; then
@@ -92,23 +139,28 @@ if [[ "$ENABLE_AUTH" =~ ^[Yy]$ ]]; then
         exit 1
     fi
     
-    # 构建 auth 配置 (注意缩进)
     AUTH_CONFIG="    basic_auth {
-        $USERNAME \$2a$(echo "$HASHED_PASSWORD" | sed 's/\$/\\$/g' | cut -d'$' -f3-)
+        $USERNAME $HASHED_PASSWORD
     }"
 fi
 
-# 5. 创建目录
+# 6. 创建目录
 echo -e "${GREEN}[信息] 创建工作目录: $WORK_DIR${NC}"
 mkdir -p "$WORK_DIR/data"
 cd "$WORK_DIR" || exit 1
 
-# 6. 生成 docker-compose.yml
-cat > docker-compose.yml <<EOF
+# 7. 生成 docker-compose.yml
+echo -e "${GREEN}[信息] 生成 docker-compose.yml...${NC}"
+
+cat > docker-compose.yml <<'EOF_COMPOSE'
 version: '3.8'
 
 services:
-  # Docker Hub 代理
+EOF_COMPOSE
+
+# 添加 Docker Hub
+if [ "$ENABLE_DOCKERHUB" = true ]; then
+    cat >> docker-compose.yml <<'EOF_DOCKERHUB'
   registry-dockerhub:
     image: registry:2
     restart: always
@@ -121,7 +173,12 @@ services:
     networks:
       - proxy-net
 
-  # GitHub Container Registry 代理
+EOF_DOCKERHUB
+fi
+
+# 添加 GitHub
+if [ "$ENABLE_GHCR" = true ]; then
+    cat >> docker-compose.yml <<'EOF_GHCR'
   registry-ghcr:
     image: registry:2
     restart: always
@@ -134,6 +191,83 @@ services:
     networks:
       - proxy-net
 
+EOF_GHCR
+fi
+
+# 添加 GCR
+if [ "$ENABLE_GCR" = true ]; then
+    cat >> docker-compose.yml <<'EOF_GCR'
+  registry-gcr:
+    image: registry:2
+    restart: always
+    container_name: registry-gcr
+    environment:
+      REGISTRY_PROXY_REMOTEURL: https://gcr.io
+      REGISTRY_STORAGE_DELETE_ENABLED: "true"
+    volumes:
+      - ./data/registry-gcr:/var/lib/registry
+    networks:
+      - proxy-net
+
+EOF_GCR
+fi
+
+# 添加 Kubernetes
+if [ "$ENABLE_K8S" = true ]; then
+    cat >> docker-compose.yml <<'EOF_K8S'
+  registry-k8s:
+    image: registry:2
+    restart: always
+    container_name: registry-k8s
+    environment:
+      REGISTRY_PROXY_REMOTEURL: https://registry.k8s.io
+      REGISTRY_STORAGE_DELETE_ENABLED: "true"
+    volumes:
+      - ./data/registry-k8s:/var/lib/registry
+    networks:
+      - proxy-net
+
+EOF_K8S
+fi
+
+# 添加 Quay
+if [ "$ENABLE_QUAY" = true ]; then
+    cat >> docker-compose.yml <<'EOF_QUAY'
+  registry-quay:
+    image: registry:2
+    restart: always
+    container_name: registry-quay
+    environment:
+      REGISTRY_PROXY_REMOTEURL: https://quay.io
+      REGISTRY_STORAGE_DELETE_ENABLED: "true"
+    volumes:
+      - ./data/registry-quay:/var/lib/registry
+    networks:
+      - proxy-net
+
+EOF_QUAY
+fi
+
+# 添加 NVIDIA
+if [ "$ENABLE_NVCR" = true ]; then
+    cat >> docker-compose.yml <<'EOF_NVCR'
+  registry-nvcr:
+    image: registry:2
+    restart: always
+    container_name: registry-nvcr
+    environment:
+      REGISTRY_PROXY_REMOTEURL: https://nvcr.io
+      REGISTRY_STORAGE_DELETE_ENABLED: "true"
+    volumes:
+      - ./data/registry-nvcr:/var/lib/registry
+    networks:
+      - proxy-net
+
+EOF_NVCR
+fi
+
+# 添加 Caddy
+cat >> docker-compose.yml <<'EOF_CADDY'
   caddy:
     image: caddy:latest
     restart: always
@@ -141,78 +275,155 @@ services:
     ports:
       - "80:80"
       - "443:443"
-      - "443:443/udp"  # 支持 HTTP/3
+      - "443:443/udp"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - ./data/caddy_data:/data
       - ./data/caddy_config:/config
-    depends_on:
-      - registry-dockerhub
-      - registry-ghcr
     networks:
       - proxy-net
 
 networks:
   proxy-net:
     driver: bridge
+EOF_CADDY
+
+# 8. 生成 Caddyfile
+echo -e "${GREEN}[信息] 生成 Caddyfile...${NC}"
+
+cat > Caddyfile <<EOF
+# 通用配置
+{
+    admin off
+    log {
+        output file /data/caddy.log
+        format json
+    }
+}
+
 EOF
 
-# 7. 生成 Caddyfile
-cat > Caddyfile <<EOF
+# Docker Hub
+if [ "$ENABLE_DOCKERHUB" = true ]; then
+    cat >> Caddyfile <<EOF
 # Docker Hub 代理
-hub.$DOMAIN {
+hub.$BASE_DOMAIN {
     reverse_proxy registry-dockerhub:5000
     
-    # 认证配置
 $AUTH_CONFIG
 
-    # 安全头部
     header {
         -Server
         Strict-Transport-Security "max-age=31536000;"
     }
-    
-    # 日志
-    log {
-        output file /data/access-dockerhub.log
-        format json
-    }
 }
 
-# GitHub Container Registry 代理
-ghcr.$DOMAIN {
-    reverse_proxy registry-ghcr:5000
-    
-    # 认证配置
-$AUTH_CONFIG
-
-    # 安全头部
-    header {
-        -Server
-        Strict-Transport-Security "max-age=31536000;"
-    }
-    
-    # 日志
-    log {
-        output file /data/access-ghcr.log
-        format json
-    }
-}
 EOF
-
-# 8. 预检查配置文件
-echo -e "${GREEN}[信息] 检查配置文件...${NC}"
-echo -e "${YELLOW}--- Caddyfile 内容 ---${NC}"
-cat Caddyfile
-echo -e "${YELLOW}----------------------${NC}"
-
-read -r -p "配置是否正确？[y/n] > " CONFIRM
-if [[ ! "$CONFIRM" =~ ^[Yy]$ ]]; then
-    echo -e "${YELLOW}[取消] 已取消部署${NC}"
-    exit 0
 fi
 
-# 9. 停止旧容器 (如果存在)
+# GitHub
+if [ "$ENABLE_GHCR" = true ]; then
+    cat >> Caddyfile <<EOF
+# GitHub Container Registry 代理
+ghcr.$BASE_DOMAIN {
+    reverse_proxy registry-ghcr:5000
+    
+$AUTH_CONFIG
+
+    header {
+        -Server
+        Strict-Transport-Security "max-age=31536000;"
+    }
+}
+
+EOF
+fi
+
+# GCR
+if [ "$ENABLE_GCR" = true ]; then
+    cat >> Caddyfile <<EOF
+# Google Container Registry 代理
+gcr.$BASE_DOMAIN {
+    reverse_proxy registry-gcr:5000
+    
+$AUTH_CONFIG
+
+    header {
+        -Server
+        Strict-Transport-Security "max-age=31536000;"
+    }
+}
+
+EOF
+fi
+
+# Kubernetes
+if [ "$ENABLE_K8S" = true ]; then
+    cat >> Caddyfile <<EOF
+# Kubernetes Registry 代理
+k8s.$BASE_DOMAIN {
+    reverse_proxy registry-k8s:5000
+    
+$AUTH_CONFIG
+
+    header {
+        -Server
+        Strict-Transport-Security "max-age=31536000;"
+    }
+}
+
+EOF
+fi
+
+# Quay
+if [ "$ENABLE_QUAY" = true ]; then
+    cat >> Caddyfile <<EOF
+# Quay.io 代理
+quay.$BASE_DOMAIN {
+    reverse_proxy registry-quay:5000
+    
+$AUTH_CONFIG
+
+    header {
+        -Server
+        Strict-Transport-Security "max-age=31536000;"
+    }
+}
+
+EOF
+fi
+
+# NVIDIA
+if [ "$ENABLE_NVCR" = true ]; then
+    cat >> Caddyfile <<EOF
+# NVIDIA GPU Cloud 代理
+nvcr.$BASE_DOMAIN {
+    reverse_proxy registry-nvcr:5000
+    
+$AUTH_CONFIG
+
+    header {
+        -Server
+        Strict-Transport-Security "max-age=31536000;"
+    }
+}
+
+EOF
+fi
+
+# 9. 预览配置
+echo -e "${GREEN}[信息] 配置文件预览${NC}"
+echo -e "${YELLOW}--- docker-compose.yml ---${NC}"
+cat docker-compose.yml
+echo ""
+echo -e "${YELLOW}--- Caddyfile ---${NC}"
+cat Caddyfile
+echo -e "${YELLOW}-------------------------${NC}"
+echo ""
+
+read -r -p "配置正确？按回车开始部署 (Ctrl+C 取消)..."
+
+# 10. 清理旧容器
 echo -e "${GREEN}[信息] 清理旧容器...${NC}"
 if docker compose version &> /dev/null; then
     docker compose down 2>/dev/null || true
@@ -220,55 +431,109 @@ else
     docker-compose down 2>/dev/null || true
 fi
 
-# 10. 启动服务
-echo -e "${GREEN}[信息] 正在启动服务...${NC}"
+# 11. 启动服务
+echo -e "${GREEN}[信息] 启动服务...${NC}"
 if docker compose version &> /dev/null; then
     docker compose up -d
 else
     docker-compose up -d
 fi
 
-# 11. 等待服务启动
-echo -e "${GREEN}[信息] 等待服务启动...${NC}"
-sleep 5
+# 12. 等待服务启动
+echo -e "${GREEN}[信息] 等待服务启动 (10秒)...${NC}"
+sleep 10
 
-# 12. 检查服务状态
+# 13. 检查服务状态
 if docker compose version &> /dev/null; then
     docker compose ps
 else
     docker-compose ps
 fi
 
-# 13. 输出使用说明
+# 14. 输出使用说明
+echo ""
 echo -e "${GREEN}==============================================${NC}"
 echo -e "${GREEN}   部署成功！   ${NC}"
 echo -e "${GREEN}==============================================${NC}"
-echo -e ""
-echo -e "${YELLOW}重要提示：${NC}"
-echo -e "1. 请确保域名 ${GREEN}$DOMAIN${NC} 已正确解析到本服务器"
-echo -e "2. Caddy 会自动申请 Let's Encrypt SSL 证书"
-echo -e "3. 首次访问可能需要等待 1-2 分钟完成证书申请"
-echo -e ""
+echo ""
 
 if [[ "$ENABLE_AUTH" =~ ^[Yy]$ ]]; then
-    echo -e "${YELLOW}使用方法（需认证）：${NC}"
-    echo -e "1. 登录代理服务器："
-    echo -e "   ${GREEN}docker login $DOMAIN${NC}"
-    echo -e "   用户名: ${GREEN}$USERNAME${NC}"
-    echo -e ""
-    echo -e "2. 拉取镜像："
-    echo -e "   ${GREEN}docker pull $DOMAIN/library/alpine:latest${NC}"
-    echo -e "   ${GREEN}docker pull $DOMAIN/mysql/mysql-server:latest${NC}"
-else
-    echo -e "${YELLOW}使用方法（无认证）：${NC}"
-    echo -e "   ${GREEN}docker pull $DOMAIN/library/alpine:latest${NC}"
-    echo -e "   ${GREEN}docker pull $DOMAIN/mysql/mysql-server:latest${NC}"
+    echo -e "${YELLOW}认证信息：${NC}"
+    echo -e "  用户名: ${GREEN}$USERNAME${NC}"
+    echo -e "  密码: ${GREEN}(你设置的密码)${NC}"
+    echo ""
 fi
 
-echo -e ""
+echo -e "${YELLOW}使用示例：${NC}"
+echo ""
+
+if [ "$ENABLE_DOCKERHUB" = true ]; then
+    echo -e "${BLUE}Docker Hub (hub.$BASE_DOMAIN):${NC}"
+    if [[ "$ENABLE_AUTH" =~ ^[Yy]$ ]]; then
+        echo -e "  docker login hub.$BASE_DOMAIN"
+    fi
+    echo -e "  docker pull hub.$BASE_DOMAIN/library/alpine:latest"
+    echo -e "  docker pull hub.$BASE_DOMAIN/library/nginx:latest"
+    echo -e "  docker pull hub.$BASE_DOMAIN/mysql/mysql-server:latest"
+    echo ""
+fi
+
+if [ "$ENABLE_GHCR" = true ]; then
+    echo -e "${BLUE}GitHub (ghcr.$BASE_DOMAIN):${NC}"
+    if [[ "$ENABLE_AUTH" =~ ^[Yy]$ ]]; then
+        echo -e "  docker login ghcr.$BASE_DOMAIN"
+    fi
+    echo -e "  docker pull ghcr.$BASE_DOMAIN/owner/repo:tag"
+    echo ""
+fi
+
+if [ "$ENABLE_GCR" = true ]; then
+    echo -e "${BLUE}Google GCR (gcr.$BASE_DOMAIN):${NC}"
+    if [[ "$ENABLE_AUTH" =~ ^[Yy]$ ]]; then
+        echo -e "  docker login gcr.$BASE_DOMAIN"
+    fi
+    echo -e "  docker pull gcr.$BASE_DOMAIN/google-containers/pause:3.2"
+    echo ""
+fi
+
+if [ "$ENABLE_K8S" = true ]; then
+    echo -e "${BLUE}Kubernetes (k8s.$BASE_DOMAIN):${NC}"
+    if [[ "$ENABLE_AUTH" =~ ^[Yy]$ ]]; then
+        echo -e "  docker login k8s.$BASE_DOMAIN"
+    fi
+    echo -e "  docker pull k8s.$BASE_DOMAIN/pause:3.9"
+    echo -e "  docker pull k8s.$BASE_DOMAIN/kube-apiserver:v1.28.0"
+    echo ""
+fi
+
+if [ "$ENABLE_QUAY" = true ]; then
+    echo -e "${BLUE}Quay.io (quay.$BASE_DOMAIN):${NC}"
+    if [[ "$ENABLE_AUTH" =~ ^[Yy]$ ]]; then
+        echo -e "  docker login quay.$BASE_DOMAIN"
+    fi
+    echo -e "  docker pull quay.$BASE_DOMAIN/coreos/etcd:latest"
+    echo ""
+fi
+
+if [ "$ENABLE_NVCR" = true ]; then
+    echo -e "${BLUE}NVIDIA (nvcr.$BASE_DOMAIN):${NC}"
+    if [[ "$ENABLE_AUTH" =~ ^[Yy]$ ]]; then
+        echo -e "  docker login nvcr.$BASE_DOMAIN"
+    fi
+    echo -e "  docker pull nvcr.$BASE_DOMAIN/nvidia/cuda:12.0-base"
+    echo ""
+fi
+
 echo -e "${YELLOW}管理命令：${NC}"
-echo -e "查看日志: ${GREEN}cd $WORK_DIR && docker compose logs -f${NC}"
-echo -e "停止服务: ${GREEN}cd $WORK_DIR && docker compose down${NC}"
-echo -e "重启服务: ${GREEN}cd $WORK_DIR && docker compose restart${NC}"
-echo -e ""
-echo -e "配置文件路径: ${GREEN}$WORK_DIR${NC}"
+echo -e "  查看日志: ${GREEN}cd $WORK_DIR && docker compose logs -f${NC}"
+echo -e "  停止服务: ${GREEN}cd $WORK_DIR && docker compose down${NC}"
+echo -e "  重启服务: ${GREEN}cd $WORK_DIR && docker compose restart${NC}"
+echo -e "  查看状态: ${GREEN}cd $WORK_DIR && docker compose ps${NC}"
+echo ""
+echo -e "配置文件: ${GREEN}$WORK_DIR${NC}"
+echo -e "证书自动续期: ${GREEN}Caddy 会自动管理 SSL 证书${NC}"
+echo ""
+echo -e "${YELLOW}注意事项：${NC}"
+echo -e "1. 首次访问可能需要 1-2 分钟等待 SSL 证书申请"
+echo -e "2. 确保所有子域名 DNS 已正确解析"
+echo -e "3. 镜像会缓存在 $WORK_DIR/data/ 目录下"

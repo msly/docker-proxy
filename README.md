@@ -31,3 +31,39 @@
    ```bash
    # 赋予执行权限
    chmod +x deploy.sh
+
+
+## 使用场景
+
+```bash
+# Kubernetes 集群部署
+docker pull k8s.example.com/kube-apiserver:v1.28.0
+docker pull k8s.example.com/kube-controller-manager:v1.28.0
+docker pull k8s.example.com/coredns/coredns:v1.10.1
+
+# AI/机器学习
+docker pull nvcr.example.com/nvidia/cuda:12.0-base
+docker pull nvcr.example.com/nvidia/pytorch:23.10-py3
+
+# Red Hat/OpenShift 生态
+docker pull quay.example.com/coreos/etcd:v3.5.0
+docker pull quay.example.com/prometheus/prometheus:latest
+
+# Google Cloud
+docker pull gcr.example.com/google-containers/pause:3.2
+
+# GitHub 项目
+docker pull ghcr.example.com/actions/runner:latest
+```
+
+## 完整镜像源对照表
+
+|镜像源|原始地址|代理地址|主要用途|
+|---|---|---|---|
+|**Docker Hub**|`docker.io`|`hub.example.com`|最常用，官方镜像和社区镜像|
+|**GitHub**|`ghcr.io`|`ghcr.example.com`|GitHub Actions 和开源项目|
+|**Google GCR**|`gcr.io`|`gcr.example.com`|Google Cloud 服务|
+|**Kubernetes**|`registry.k8s.io`|`k8s.example.com`|K8s 官方组件 (新)|
+|~~k8s.gcr.io~~|`k8s.gcr.io`|-|K8s 旧地址，已废弃|
+|**Quay**|`quay.io`|`quay.example.com`|Red Hat/CoreOS 生态|
+|**NVIDIA**|`nvcr.io`|`nvcr.example.com`|NVIDIA GPU/CUDA 镜像|
