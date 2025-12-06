@@ -108,15 +108,29 @@ cat > docker-compose.yml <<EOF
 version: '3.8'
 
 services:
-  registry:
+  # Docker Hub 代理
+  registry-dockerhub:
     image: registry:2
     restart: always
-    container_name: registry-mirror
+    container_name: registry-dockerhub
     environment:
       REGISTRY_PROXY_REMOTEURL: https://registry-1.docker.io
       REGISTRY_STORAGE_DELETE_ENABLED: "true"
     volumes:
-      - ./data/registry:/var/lib/registry
+      - ./data/registry-dockerhub:/var/lib/registry
+    networks:
+      - proxy-net
+
+  # GitHub Container Registry 代理
+  registry-ghcr:
+    image: registry:2
+    restart: always
+    container_name: registry-ghcr
+    environment:
+      REGISTRY_PROXY_REMOTEURL: https://ghcr.io
+      REGISTRY_STORAGE_DELETE_ENABLED: "true"
+    volumes:
+      - ./data/registry-ghcr:/var/lib/registry
     networks:
       - proxy-net
 
@@ -133,7 +147,8 @@ services:
       - ./data/caddy_data:/data
       - ./data/caddy_config:/config
     depends_on:
-      - registry
+      - registry-dockerhub
+      - registry-ghcr
     networks:
       - proxy-net
 
@@ -144,8 +159,9 @@ EOF
 
 # 7. 生成 Caddyfile
 cat > Caddyfile <<EOF
-$DOMAIN {
-    reverse_proxy registry:5000
+# Docker Hub 代理
+hub.$DOMAIN {
+    reverse_proxy registry-dockerhub:5000
     
     # 认证配置
 $AUTH_CONFIG
@@ -158,7 +174,27 @@ $AUTH_CONFIG
     
     # 日志
     log {
-        output file /data/access.log
+        output file /data/access-dockerhub.log
+        format json
+    }
+}
+
+# GitHub Container Registry 代理
+ghcr.$DOMAIN {
+    reverse_proxy registry-ghcr:5000
+    
+    # 认证配置
+$AUTH_CONFIG
+
+    # 安全头部
+    header {
+        -Server
+        Strict-Transport-Security "max-age=31536000;"
+    }
+    
+    # 日志
+    log {
+        output file /data/access-ghcr.log
         format json
     }
 }
